@@ -42,6 +42,7 @@ enum Palette {
     static let mem = Color(red: 0.10, green: 0.75, blue: 0.38)
     static let net = Color(red: 0.00, green: 0.66, blue: 0.93)
     static let power = Color(red: 0.96, green: 0.73, blue: 0.07)
+    static let purple = Color(red: 0.48, green: 0.36, blue: 0.88)
     static let cyan = Color(red: 0.00, green: 0.78, blue: 0.87)
     static let tempRed = Color(red: 0.94, green: 0.30, blue: 0.28)
 }
@@ -96,6 +97,8 @@ struct ModuleCard<Content: View>: View {
     var onOpen: (() -> Void)? = nil
     /// 卡片内容含滑杆/开关等交互控件时置 true：不整卡包装按钮，避免手势冲突
     var contentInteractive: Bool = false
+    /// 是否在右上角显示进入箭头（温度/风扇卡按用户要求隐藏，整卡点击仍保留）
+    var showChevron: Bool = true
     @ViewBuilder var content: Content
     @State private var hovering = false
 
@@ -109,8 +112,8 @@ struct ModuleCard<Content: View>: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(Palette.navy)
                 Spacer()
-                if onOpen != nil {
-                    // 整卡可点：箭头只作视觉指示（加大加亮）
+                if onOpen != nil && showChevron {
+                    // 整卡可点：箭头只作视觉指示（温度/风扇卡隐藏，但点击跳转不变）
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(hovering ? color : Palette.subGray)
@@ -192,6 +195,10 @@ struct RootView: View {
     var onQuit: () -> Void = { NSApp.terminate(nil) }
     @State private var showSettings = false
     @State private var detail: DetailPage?
+    /// 安装风扇辅助工具前的确认提示（详情页扩展中也使用，不能 private）
+    @State var showHelperInstallPrompt = false
+    /// 从内存清理页发起的安装：装完后自动执行一次 purge
+    @State var helperInstallPurgeAfter = false
 
     var p: PanelState { monitor.panel }
 
@@ -210,6 +217,18 @@ struct RootView: View {
         }
         .padding(12)
         .background(Palette.background) // 跟随系统深浅色自动切换
+        // 安装风扇辅助工具统一确认提示（主界面与详情页共用）
+        .confirmationDialog(L("Fan speed control needs a helper"),
+                            isPresented: $showHelperInstallPrompt,
+                            titleVisibility: .visible) {
+            Button(L("Install fan helper")) {
+                monitor.autoPurgeAfterInstall = helperInstallPurgeAfter
+                monitor.installOrUpdateHelper()
+            }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("To use fan speed control correctly, MacMeter needs to install a tiny root helper (macmeter-fanctl). It only talks to the SMC — no network access, no data collection. You will be asked for the administrator password once."))
+        }
     }
 
     // 主控制台页（设置卡在 ScrollView 内部：总高度恒定，窗口不随设置展开变形）
@@ -224,19 +243,38 @@ struct RootView: View {
                     }
                     if settings.isEnabled(.overview) { overviewGrid }
                     if settings.isEnabled(.thermals), !p.temps.isEmpty { thermalsCard }
-                    if settings.isEnabled(.fans), !p.fans.isEmpty { fansCard }
+                    if settings.isEnabled(.fans) { fansCard }
                     if settings.isEnabled(.network) { networkCard }
                     if settings.isEnabled(.disk) { diskCard }
                     if settings.isEnabled(.power) { powerCard }
                 }
                 .padding(.horizontal, 2)
             }
-            // 底部尾缀
-            Text("Made with ❤️ · Power by Healer.卢")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundColor(Palette.faintGray)
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, 2)
+            // 底部尾缀：活动监视器快捷入口（全宽渐变）+ 签名（居中）
+            VStack(spacing: 6) {
+                Button(action: {
+                    NSWorkspace.shared.launchApplication("Activity Monitor")
+                }) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "gauge.with.dots.needle.bottom.50percent")
+                            .font(.system(size: 12, weight: .bold))
+                        Text(L("Activity Monitor"))
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(LinearGradient(colors: [Palette.cpu, Palette.net],
+                                                              startPoint: .leading, endPoint: .trailing)))
+                    .shadow(color: Palette.net.opacity(0.3), radius: 6, y: 2)
+                }
+                .buttonStyle(PressScaleStyle())
+                Text("Made with ❤️ · Power by Healer.卢")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(Palette.faintGray)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 2)
         }
     }
 
@@ -276,9 +314,10 @@ struct RootView: View {
                 Text(d.title)
                     .font(.system(size: 17, weight: .bold))
                     .foregroundColor(Palette.navy)
-                Text(monitor.chip.modelID)
+                Text(monitor.chip.modelName)
                     .font(.system(size: 9.5))
                     .foregroundColor(Palette.subGray)
+                    .help(DeviceModels.detailedName(for: monitor.chip.modelID))
             }
             Spacer()
             Text(monitor.chip.brand)
@@ -303,23 +342,31 @@ struct RootView: View {
     // 顶部：Logo + 标题 + 状态胶囊 + 设置齿轮
     private var header: some View {
         HStack(spacing: 9) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(LinearGradient(colors: [Palette.cpu, Palette.net],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: 30, height: 30)
-                .overlay(Image(systemName: "waveform.path").font(.system(size: 14, weight: .bold)).foregroundColor(.white))
-            VStack(alignment: .leading, spacing: 0) {
-                Text("MacMeter")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(Palette.navy)
-                Text(L("Live System Monitoring"))
-                    .font(.system(size: 10))
-                    .foregroundColor(Palette.subGray)
+                .frame(width: 38, height: 38)
+                .overlay(Image(systemName: "waveform.path").font(.system(size: 17, weight: .bold)).foregroundColor(.white))
+                .shadow(color: Palette.net.opacity(0.25), radius: 5, y: 2)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("MacMeter")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(Palette.navy)
+                    Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—")")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(Palette.net)
+                }
+                HStack(spacing: 4) {
+                    Text(L("Live System Monitoring"))
+                    Text("·")
+                    Text(DeviceModels.shortName(for: monitor.chip.modelID))
+                }
+                .font(.system(size: 9.5))
+                .foregroundColor(Palette.faintGray)
+                .help(DeviceModels.detailedName(for: monitor.chip.modelID))
             }
             Spacer()
-            Text(monitor.chip.brand)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(Palette.faintGray)
             HStack(spacing: 4) {
                 Circle().fill(Palette.mem).frame(width: 6, height: 6)
                 Text(L("Normal")).font(.system(size: 10.5, weight: .semibold)).foregroundColor(Palette.navy)
@@ -342,25 +389,23 @@ struct RootView: View {
         }
     }
 
-    // 设置面板：菜单栏内容 + 模块开关 + 刷新频率 + 告警/自启 + 自动清理
+    // 设置面板：独立玻璃卡片组（与主界面模块卡一致）
     private var settingsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 7) {
-                Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .semibold)).foregroundColor(Palette.net)
-                Text(L("Console Settings")).font(.system(size: 13, weight: .bold)).foregroundColor(Palette.navy)
-                Spacer()
+        VStack(spacing: 10) {
+            ModuleCard(title: L("Menu bar items"), icon: "menubar.rectangle", color: Palette.net) {
+                togglesSection
             }
+            ModuleCard(title: L("Alerts & Launch"), icon: "bell.badge", color: Palette.tempRed) {
+                alertAndLaunchSection
+            }
+            ModuleCard(title: L("Auto clean caches"), icon: "trash", color: Palette.navy) {
+                autoCleanSection
+            }
+        }
+    }
 
-            togglesSection
-
-            Divider().opacity(0.15)
-
-            alertAndLaunchSection
-
-            Divider().opacity(0.15)
-
-            // 自动清理缓存
-            VStack(alignment: .leading, spacing: 8) {
+    private var autoCleanSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
                 Toggle(isOn: $settings.autoClean) {
                     HStack(spacing: 6) {
                         Image(systemName: "trash").font(.system(size: 11)).foregroundColor(Palette.net)
@@ -409,12 +454,6 @@ struct RootView: View {
                     Spacer()
                 }
             }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(Palette.net.opacity(0.25), lineWidth: 1))
-        .shadow(color: Palette.line, radius: 6, y: 2)
     }
 
     // 菜单栏开关 + 模块开关 + 刷新频率（独立子视图，避开 ViewBuilder 10 视图上限）
@@ -511,7 +550,7 @@ struct RootView: View {
 
     static let barItemOptions: [(id: String, label: String)] = [
         ("cpu", "CPU"), ("mem", "MEM"), ("temp", "°C"), ("fan", "RPM"),
-        ("net", "↓↑"), ("disk", "R/W"), ("bat", "BAT"), ("pwr", "⚡W"), ("chip", "M4"),
+        ("net", "↓↑"), ("disk", "R/W"), ("bat", "BAT"), ("pwr", "⚡W"), ("chip", "芯片"),
     ]
 
     // 总览：2×2 圆环仪表卡（CPU / 内存 / 网络 / 电源）
@@ -521,34 +560,45 @@ struct RootView: View {
                          progress: p.cpuTotal / 100,
                          big: String(format: "%.0f%%", p.cpuTotal),
                          sub: cpuSub,
-                         bottom: AnyView(Sparkline(values: p.cpuHistory, color: Palette.cpu).frame(height: 22))) }
-            overviewButton(.memory) { overviewTile(label: L("Memory"), color: Palette.mem, icon: "memorychip",
-                         progress: memFrac,
-                         big: Fmt.bytes(p.memUsed),
-                         sub: p.memTotal > 0 ? Fmt.bytes(p.memTotal) : "",
-                         bottom: AnyView(VStack(spacing: 5) {
-                             segmentedMemoryBar
-                             HStack { Spacer(); Pill(text: String(format: "%.0f%%", memFrac * 100), color: Palette.mem) }
+                         bottom: AnyView(HStack(spacing: 6) {
+                             Sparkline(values: p.cpuHistory, color: Palette.cpu).frame(height: 22)
+                             Pill(text: String(format: "%@ %.0f%%", L("System"), p.cpuSystem), color: Palette.cpu)
                          }.frame(height: 22))) }
-            overviewButton(.network) { overviewTile(label: L("Network"), color: Palette.net, icon: "arrow.up.arrow.down",
-                         progress: min((p.netDown + p.netUp) / 10_485_760, 1),
-                         big: Fmt.rate(p.netDown + p.netUp),
-                         sub: String(format: "↓%@ ↑%@", Fmt.rate(p.netDown), Fmt.rate(p.netUp)),
-                         bottom: AnyView(HStack { Pill(text: netQuality, color: netQualityColor); Spacer()                     }.frame(height: 22)))
-            }
-            overviewButton(.power) { overviewTile(label: L("Power"), color: Palette.power, icon: "bolt",
-                         progress: powerProgress,
-                         big: powerBigText,
-                         sub: powerSubText,
+            overviewButton(.temps) { overviewTile(label: "GPU", color: Palette.purple, icon: "desktopcomputer",
+                         progress: (p.gpuUsage ?? 0) / 100,
+                         big: p.gpuUsage.map { String(format: "%.0f%%", $0) } ?? (p.gpuTemp.map { String(format: "%.0f°C", $0) } ?? "—"),
+                         sub: p.gpuTemp.map { String(format: "GPU · %.0f °C", $0) } ?? L("GPU usage unavailable"),
                          bottom: AnyView(HStack {
-                             if systemWatts != nil {
-                                 Pill(text: L("System Power"), color: Palette.power)
-                             } else if let b = p.battery {
-                                 Pill(text: b.charging ? L("Charging") : b.acPowered ? L("AC Power") : L("On battery"), color: b.charging ? Palette.mem : Palette.power)
-                             }
+                             if let u = p.gpuUsage { MeterBar(fraction: min(u / 100, 1), color: Palette.purple) }
                              Spacer()
                          }.frame(height: 22))) }
+            overviewButton(.memory) { overviewTile(label: L("Memory Pressure"), color: Palette.mem, icon: "memorychip",
+                         progress: memFrac,
+                         big: memoryPressureText,
+                         sub: "\(Fmt.bytes(p.memUsed)) / \(Fmt.bytes(p.memTotal))",
+                         bottom: AnyView(VStack(spacing: 5) {
+                             segmentedMemoryBar
+                             HStack { Spacer(); Pill(text: memoryPressurePill, color: Palette.mem) }
+                         }.frame(height: 22))) }
+            overviewButton(.power) { overviewTile(label: L("Power"), color: Palette.power, icon: "bolt",
+                         progress: batteryProgress,
+                         big: (p.power?.smcSystemWatts ?? p.power?.systemWatts).map { String(format: "%.1f W", $0) } ?? batteryText,
+                         sub: p.power?.chipWatts.map { String(format: "%@ · %.1f W", L("Chip Power"), $0) } ?? batterySub,
+                         bottom: AnyView(HStack(spacing: 6) {
+                             Sparkline(values: p.powerHistory, color: Palette.power).frame(height: 22)
+                             if let aw = p.power?.adapterWatts, p.power?.onAC == true {
+                                 Pill(text: Fmt.watts(aw), color: Palette.power)
+                             }
+                         }.frame(height: 22))) }
         }
+    }
+
+    private var memoryPressureText: String {
+        switch p.memPressureLevel { case 1: return L("Low"); case 2: return L("Medium"); default: return L("High") }
+    }
+
+    private var memoryPressurePill: String {
+        switch p.memPressureLevel { case 1: return L("Normal"); case 2: return L("Warning"); default: return L("Critical") }
     }
 
     private func openDetail(_ page: DetailPage?) {
@@ -565,25 +615,29 @@ struct RootView: View {
     private func overviewTile(label: String, color: Color, icon: String,
                               progress: Double, big: String, sub: String,
                               bottom: AnyView) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 9) {
-                GaugeRing(progress: progress, color: color, icon: icon)
-                VStack(alignment: .leading, spacing: 1) {
+        // MacMonitor 版式：圆环+图标 左上，标签右上，大数字右对齐，副信息右对齐
+        VStack(spacing: 6) {
+            HStack(alignment: .top, spacing: 9) {
+                GaugeRing(progress: progress, color: color, icon: icon, size: 40)
+                Spacer()
+                VStack(alignment: .trailing, spacing: 0) {
                     Text(label).font(.system(size: 11)).foregroundColor(Palette.subGray)
                     Text(big)
-                        .font(.system(size: 21, weight: .bold, design: .rounded))
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(Palette.navy)
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
                 }
-                Spacer(minLength: 0)
             }
-            Text(sub)
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundColor(Palette.faintGray)
-                .lineLimit(1)
+            HStack(spacing: 0) {
+                Spacer()
+                Text(sub)
+                    .font(.system(size: 10))
+                    .monospacedDigit()
+                    .foregroundColor(Palette.faintGray)
+                    .lineLimit(1)
+            }
             bottom
         }
         .padding(12)
@@ -643,30 +697,10 @@ struct RootView: View {
         return b.acPowered ? L("AC Power") : L("On battery")
     }
 
-    // 总览电源卡：无电池机型（Mac mini / Studio / Mac Pro）优先显示系统功耗，
-    // 避免显示「— / No battery」让人误以为功率采集失败。
-    private var systemWatts: Double? {
-        p.power?.smcSystemWatts ?? p.power?.systemWatts
-    }
-    private var powerBigText: String {
-        if let w = systemWatts { return String(format: "%.1f W", w) }
-        return batteryText
-    }
-    private var powerSubText: String {
-        if systemWatts != nil {
-            if let b = p.battery { return "\(b.percent)% · \(batterySub)" }
-            return "AC Power"
-        }
-        return batterySub
-    }
-    private var powerProgress: Double {
-        if let w = systemWatts { return min(max(w / 100.0, 0.02), 1) } // 100W 满量程
-        return batteryProgress
-    }
-
     // 温度：Thermals 页复刻
     private var thermalsCard: some View {
-        ModuleCard(title: L("Temperature Overview"), icon: "thermometer.medium", color: Palette.tempRed, onOpen: { openDetail(.temps) }) {
+        ModuleCard(title: L("Temperature Overview"), icon: "thermometer.medium", color: Palette.tempRed,
+                   onOpen: { openDetail(.temps) }, showChevron: false) {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 8) {
                 ForEach(p.temps.prefix(8)) { t in ThermalTile(reading: t) }
             }
@@ -680,8 +714,22 @@ struct RootView: View {
     // 风扇：Fans & Cooling 复刻（min / target·current / max 胶囊）+ 调速控制
     private var fansCard: some View {
         ModuleCard(title: L("Fans & Cooling"), icon: "fanblades", color: Palette.cyan,
-                   onOpen: { openDetail(.fans) }, contentInteractive: monitor.fanCapability) {
+                   onOpen: { openDetail(.fans) }, contentInteractive: monitor.fanCapability,
+                   showChevron: false) {
             VStack(spacing: 10) {
+                // 空态兜底：首次启动 SMC 偶发打开失败或正在检测时，显示提示而不是隐藏整张卡片，
+                // 避免用户误以为"没有风扇页面"
+                if p.fans.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(monitor.smcAvailable
+                             ? L("Detecting fans…")
+                             : L("Cannot access SMC — retrying automatically"))
+                            .font(.system(size: 11)).foregroundColor(Palette.subGray)
+                        Spacer()
+                    }
+                    .padding(.vertical, 8)
+                }
                 if monitor.fanCapability {
                     ForEach(Array(p.fans.enumerated()), id: \.element.id) { index, f in
                         FanControlRow(fan: f, monitor: monitor) { rpm in
@@ -704,6 +752,11 @@ struct RootView: View {
                         .background(Capsule().fill(Palette.net.opacity(0.1)))
                     }
                     .buttonStyle(.plain)
+                    if p.fans.allSatisfy({ $0.rpm <= 0 }) {
+                        Text(L("Fans parked at zero RPM"))
+                            .font(.system(size: 10)).foregroundColor(Palette.subGray)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } else {
                     // 只读展示（SMC 写入被锁定的机型）
                     ForEach(p.fans) { f in
@@ -728,18 +781,19 @@ struct RootView: View {
                         }
                     }
 
-                    // 安装 / 更新 root 辅助工具（M 系列必须，用户态写入被固件拒绝）
-                    // 细节优化：状态驱动文案与配色、安装中禁用防重复授权、失败给手动安装入口
-                    Button(action: { monitor.installOrUpdateHelper() }) {
+                    // 安装 root 辅助工具（M 系列必须；统一文案「安装风扇辅助工具」，
+                    // 点击先弹确认提示说明用途，安装中防重复授权）
+                    Button(action: {
+                        helperInstallPurgeAfter = false
+                        showHelperInstallPrompt = true
+                    }) {
                         HStack(spacing: 6) {
                             Image(systemName: monitor.helperInstalling
                                   ? "arrow.triangle.2.circlepath"
                                   : "fanblades.fill")
                             Text(monitor.helperInstalling
-                                 ? "安装中…"
-                                 : monitor.helperOutdated
-                                    ? "更新风扇辅助工具（M 系列必需）"
-                                    : "启用风扇调速")
+                                 ? L("Installing…")
+                                 : L("Install fan helper"))
                         }
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.white)
@@ -779,6 +833,11 @@ struct RootView: View {
                         Text("安装一个微型 root 辅助工具（与 Macs Fan Control 同原理）解锁风扇调速。只需输入一次管理员密码，永久生效；不联网、不上传任何数据。")
                             .font(.system(size: 9.5))
                             .foregroundColor(Palette.faintGray)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if p.fans.allSatisfy({ $0.rpm <= 0 }) {
+                        Text(L("Fans parked at zero RPM"))
+                            .font(.system(size: 10)).foregroundColor(Palette.subGray)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -856,7 +915,7 @@ struct RootView: View {
     // 电源
     // 电源：电量 + 功耗（系统功耗大字 + 趋势线 + 适配器子卡，复刻截图样式）
     private var powerCard: some View {
-        ModuleCard(title: L("Power"), icon: "bolt", color: Palette.power) {
+        ModuleCard(title: L("Power"), icon: "bolt", color: Palette.power, onOpen: { openDetail(.power) }) {
             VStack(spacing: 10) {
                 // 状态行：电量 + 接电状态
                 HStack(spacing: 10) {
@@ -929,11 +988,51 @@ struct PressScaleStyle: ButtonStyle {
     }
 }
 
+/// 纯 SwiftUI 自绘滑杆（截图青色粗轨道版式）——替代 NSSlider，规避 NSView 布局 NaN 陷阱
+struct FanSlider: View {
+    let min: Double
+    let max: Double
+    @Binding var value: Double
+    @Binding var dragging: Bool
+    var onCommit: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let span = (max - min) > 1 ? (max - min) : 1
+            let frac = Swift.min(Swift.max((value - min) / span, 0), 1)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Palette.track)
+                Capsule()
+                    .fill(LinearGradient(colors: [Palette.cyan.opacity(0.7), Palette.cyan],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(width: geo.size.width * CGFloat(frac))
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 22, height: 22)
+                    .shadow(color: Palette.navy.opacity(0.25), radius: 3, y: 1)
+                    .overlay(Circle().strokeBorder(Palette.cyan, lineWidth: 3))
+                    .offset(x: geo.size.width * CGFloat(frac) - 11)
+            }
+            .frame(height: 22)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                dragging = true
+                let f = Swift.min(Swift.max(v.location.x / Swift.max(geo.size.width, 1), 0), 1)
+                value = min + span * f
+            }.onEnded { _ in
+                dragging = false
+                onCommit()
+            })
+        }
+        .frame(height: 22)
+    }
+}
+
 // MARK: - 单风扇控制行（滑杆调速 + 自动按钮）
 
 struct FanControlRow: View {
     let fan: FanInfo
-    /// 共享 monitor：滑块草稿存于 monitor.fanDrafts，主界面与详情页读写同一份，天然同步
+    /// 共享 monitor：草稿存于 monitor.fanDrafts，主界面与详情页读写同一份，天然同步
     @ObservedObject var monitor: SystemMonitor
     /// 返回是否写入成功；失败时滑块回弹到当前实际状态
     var onApply: (Double) -> Bool
@@ -941,17 +1040,15 @@ struct FanControlRow: View {
     @State private var dragging = false
     @State private var applyFailed = false
 
-    /// 共享草稿值（按风扇 id 存储），两个 FanControlRow 实例读写同一份
     private func draftValue() -> Double { monitor.fanDrafts[fan.id] ?? fan.min }
-
-    /// 共享草稿的 Binding：SwiftUI 闭包内 monitor 是引用类型，可直接改其 @Published 字典
     private func draftBinding() -> Binding<Double> {
         Binding(get: { monitor.fanDrafts[fan.id] ?? fan.min },
                 set: { monitor.fanDrafts[fan.id] = $0 })
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 8) {
+            // 状态行：风扇名 + 徽章 + 当前转速
             HStack(alignment: .firstTextBaseline) {
                 Text(fan.name).font(.system(size: 11)).foregroundColor(Palette.subGray)
                 if fan.forced {
@@ -964,47 +1061,58 @@ struct FanControlRow: View {
                 }
                 Spacer()
                 Text(String(format: "%.0f RPM", fan.rpm))
-                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(Palette.navy)
             }
-            Slider(value: draftBinding(),
-                   in: fan.min...max(fan.max, fan.min + 4)) { editing in
-                dragging = editing
-                if !editing {
-                    applyFailed = !onApply(draftValue())
-                    if applyFailed { syncDraft() }  // 写入失败立刻回弹，避免滑块与真实转速不一致
+            // 目标大数字 + 恢复自动按钮（Intel 版新样式，M 系列保留共享草稿）
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(fan.forced ? L("Manual target") : L("Current speed"))
+                        .font(.system(size: 10.5)).foregroundColor(Palette.subGray)
+                    Text(fan.forced
+                         ? ((fan.target ?? 0) >= fan.min ? String(format: "%.0f RPM", draftValue()) : String(format: "%.0f RPM", fan.rpm))
+                         : String(format: "%.0f RPM", fan.rpm))
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(Palette.navy)
                 }
+                Spacer()
+                Button(action: {
+                    applyFailed = !onAuto()
+                    syncDraft()
+                }) {
+                    Label(L("Restore auto"), systemImage: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Capsule().fill(fan.forced ? Palette.power : Palette.mem))
+                }
+                .buttonStyle(PressScaleStyle())
             }
+            FanSlider(min: fan.min, max: max(fan.max, fan.min + 4), value: draftBinding(),
+                      dragging: $dragging) {
+                applyFailed = !onApply(draftValue())
+                if applyFailed { syncDraft() }   // 写入失败立即回弹，避免滑块与真实转速不一致
+            }
+            // 三胶囊：最低 / 目标（高亮）/ 最高
             HStack(spacing: 6) {
                 Pill(text: String(format: "%@ %.0f", L("min"), fan.min), color: Palette.subGray)
                 Spacer()
-                // 目标胶囊：手动=滑块目标值（无效目标回落实际转速）；自动=当前实际转速
-                Text(fan.forced
-                     ? ((fan.target ?? 0) >= fan.min ? String(format: "%.0f RPM", draftValue()) : String(format: "%.0f RPM", fan.rpm))
-                     : String(format: "%.0f RPM", fan.rpm))
+                Text(String(format: "%@ %.0f RPM", L("target"), fan.forced ? draftValue() : fan.rpm))
                     .font(.system(size: 11, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundColor(fan.forced ? Palette.power : Palette.cyan)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(fan.forced ? Palette.power.opacity(0.12) : Palette.cyan.opacity(0.12)))
+                    .foregroundColor(Palette.cyan)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Capsule().fill(Palette.cyan.opacity(0.14)))
                 Spacer()
                 Pill(text: String(format: "%@ %.0f", L("max"), fan.max), color: Palette.subGray)
             }
-            Button(action: {
-                applyFailed = !onAuto()
-                syncDraft()  // 以实际转速为准，不写死 min
-            }) {
-                Label(L("Restore auto"), systemImage: "arrow.clockwise")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(Palette.mem)
-            }
-            .buttonStyle(.plain)
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.thinMaterial))
         .onAppear { syncDraft() }
-        // macOS 14+ 监听具体数值字段：面板刷新后把草稿同步到真实目标/转速
+        // 监听具体字段：macOS 14+ 对自定义 struct 的 onChange 不保证触发
         .onChange(of: fan.rpm) { _ in syncDraft() }
         .onChange(of: fan.target) { _ in syncDraft() }
         .onChange(of: fan.forced) { _ in syncDraft() }
@@ -1012,10 +1120,14 @@ struct FanControlRow: View {
 
     /// 草稿同步：主界面与详情页共用 monitor.fanDrafts，两处位置始终一致
     /// - 手动模式：跟随目标转速（无效目标回落实际转速）
-    /// - 自动模式：跟随实际转速，不写死 min
+    /// - 自动模式：一律贴最左（min）——滑块只表达"手动目标"，不跟随实际转速，
+    ///   避免停转/降速时滑块悬在中间；恢复自动也立即回到最左。
     private func syncDraft(_ f: FanInfo? = nil) {
         let cur = f ?? fan
-        guard !dragging else { return }   // 拖动中不被数据刷新覆盖
+        guard !dragging else { return }
+        // 手动调速写入保护期：root helper 写入后 SMC 读回滞后 2~3 秒，
+        // 禁止用过渡态旧值覆盖用户刚拖好的草稿（恢复自动不锁草稿，立即贴最左）。
+        guard !monitor.fanWriteGuarded(fan.id) else { return }
         let lo = cur.min
         let hi = max(cur.max, lo + 4)
         let candidate: Double
@@ -1023,7 +1135,7 @@ struct FanControlRow: View {
             let t = cur.target ?? 0
             candidate = t >= lo ? t : cur.rpm
         } else {
-            candidate = cur.rpm
+            candidate = lo
         }
         monitor.fanDrafts[fan.id] = min(max(candidate, lo), hi)
     }

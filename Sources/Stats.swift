@@ -55,13 +55,19 @@ struct BatteryInfo {
     let charging: Bool
     let acPowered: Bool
     let timeToEmptyMinutes: Int?
+    let health: Double?        // 最大容量 / 设计容量（%）
+    let cycles: Int?           // 循环次数
+    let tempC: Double?         // 电池温度 °C
+    let maxMah: Int?           // 系统报告最大容量 mAh
+    let designMah: Int?        // 设计容量 mAh
 }
 
 // MARK: - 芯片信息（Intel / Apple Silicon 通用）
 
 struct ChipInfo {
     let brand: String      // 展示名：Intel Core i5-7267U / Apple M4
-    let modelID: String    // MacBookPro14,2 / Mac16,10
+    let modelID: String    // 机器码：MacBookPro14,2 / Mac16,10
+    let modelName: String  // 可读型号：MacBook Pro 13英寸 2017（四个雷雳3端口）
     let shortName: String  // 菜单栏短名：i5-7267U / M4
 
     static func read() -> ChipInfo {
@@ -95,7 +101,8 @@ struct ChipInfo {
                 short = String(brand.prefix(24))
             }
         }
-        return ChipInfo(brand: brand, modelID: model, shortName: short)
+        return ChipInfo(brand: brand, modelID: model,
+                        modelName: DeviceModels.displayName(for: model), shortName: short)
     }
 }
 
@@ -259,6 +266,23 @@ struct PanelState {
     var upHistory: [Double] = []
     var topCPU: [ProcInfo] = []
     var topMem: [ProcInfo] = []
+    var gpuUsage: Double?
+    var gpuTemp: Double?
+}
+
+/// GPU 占用率：IOAccelerator 注册表 PerformanceStatistics["Device Utilization %"]
+/// 读不到返回 nil（对应 UI 自动隐藏 GPU 卡片）
+func gpuUsage() -> Double? {
+    var iter: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) == KERN_SUCCESS else { return nil }
+    defer { IOObjectRelease(iter) }
+    let entry = IOIteratorNext(iter)
+    guard entry != 0 else { return nil }
+    defer { IOObjectRelease(entry) }
+    guard let stats = IORegistryEntryCreateCFProperty(entry, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { return nil }
+    if let u = stats["Device Utilization %"] as? Int { return Double(u) }
+    if let u = stats["Device Utilization %"] as? Double { return u }
+    return nil
 }
 
 // MARK: - 监控核心（ObservableObject）
@@ -272,6 +296,43 @@ final class SystemMonitor: ObservableObject {
     /// 由于 onChange 时序与视图创建时机不同，两处滑块位置会不一致。
     /// 提升到 monitor 后两个实例读写同一份数据，天然同步。
     @Published var fanDrafts: [String: Double] = [:]
+
+    /// 风扇写入保护期：root helper 写入 SMC 后读回有 2~3 秒延迟，
+    /// 这段时间内 refresh() 读到的是过渡态旧值（forced 仍为 false / target 仍为旧值）。
+    /// 若不加保护，过渡帧会把用户刚拖好的草稿覆盖掉，滑块出现"闪回最左端"。
+    /// 同时记录期望的手动/自动状态，使调速与恢复自动两条路径都能保持 UI 一致。
+    private struct FanWriteGuard {
+        let until: TimeInterval
+        let forced: Bool
+        let target: Double
+        /// 手动调速必须锁住草稿防止闪回；恢复自动只锁徽章，
+        /// 草稿要实时跟随转速，否则点完「恢复自动」滑块会卡住 3.5 秒。
+        let lockDraft: Bool
+    }
+    private var fanWriteGuards: [String: FanWriteGuard] = [:]
+
+    /// 读取保护状态；过期条目顺手清理，避免字典无限增长。
+    private func fanWriteGuard(_ id: String) -> FanWriteGuard? {
+        guard let g = fanWriteGuards[id] else { return nil }
+        if Date().timeIntervalSince1970 < g.until { return g }
+        fanWriteGuards[id] = nil
+        return nil
+    }
+
+    /// UI 层查询：只有手动调速的保护期禁止 syncDraft 覆盖草稿。
+    /// 恢复自动的保护期仅用于钉住「自动」徽章，草稿须实时跟随转速，避免延迟感。
+    func fanWriteGuarded(_ id: String) -> Bool {
+        guard let g = fanWriteGuard(id) else { return false }
+        return g.lockDraft
+    }
+
+    /// 标记某风扇进入写入保护期；lockDraft 为真时才把草稿钉在目标转速上。
+    private func guardFanWrite(_ id: String, forced: Bool, target: Double, lockDraft: Bool) {
+        if lockDraft { fanDrafts[id] = target }
+        fanWriteGuards[id] = FanWriteGuard(
+            until: Date().timeIntervalSince1970 + 3.5,
+            forced: forced, target: target, lockDraft: lockDraft)
+    }
 
     /// 菜单栏专用数据（非响应式，不触发任何重绘）
     private(set) var barCPU: Double = 0
@@ -298,7 +359,8 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    let smcAvailable = SMC.shared.opened
+    /// SMC 是否可访问（动态读取：延迟打开成功后 UI 空态随之更新）
+    var smcAvailable: Bool { smc.opened }
     private let smc = SMC.shared
     private var tempKeys: [(key: String, label: String)] = []
     /// 菜单栏温度专用键（关闭面板时只读这一个，省掉其余传感器扫描）
@@ -318,6 +380,8 @@ final class SystemMonitor: ObservableObject {
     /// SMC 瞬时读取失败时的粘性数据（保留上次好值，防止 UI 闪断）
     private var lastGoodFans: [FanInfo] = []
     private var lastGoodTemps: [SensorReading] = []
+    /// 温度是慢变量：全量 159 键最多每 2 秒扫描一次（详情页打开时 CPU 占用减半）
+    private var lastFullTempScan: Date = .distantPast
     /// 风扇静态元数据缓存（name/min/max 不会变化，只读一次）
     private var fanStaticCache: [Int: (name: String, min: Double, max: Double)] = [:]
 
@@ -413,6 +477,9 @@ final class SystemMonitor: ObservableObject {
             smc.reconnectIfNeeded()
         }
 
+        // GPU 占用（总览 GPU 格用；读不到自动隐藏，不增加菜单栏常驻开销）
+        let gpuU = uiActive && settings.isEnabled(.overview) ? gpuUsage() : nil
+
         let cpu = refreshCPU()
         let mem = refreshMemory()
         barCPU = cpu.total
@@ -460,6 +527,8 @@ final class SystemMonitor: ObservableObject {
             p.swapUsed = swap?.used ?? 0
             p.memPressureLevel = Self.memoryPressureLevel(usedFrac: mem.total > 0 ? Double(mem.used) / Double(mem.total) : 0)
             p.temps = temps
+            p.gpuUsage = gpuU
+            p.gpuTemp = temps.first(where: { $0.label == "GPU" })?.value
             if settings.isEnabled(.overview) {
                 p.cpuHistory.append(cpu.total)
                 if p.cpuHistory.count > 120 { p.cpuHistory.removeFirst(p.cpuHistory.count - 120) }
@@ -468,7 +537,9 @@ final class SystemMonitor: ObservableObject {
 
         // 风扇：菜单栏需要 或 面板模块开启
         if bar.contains("fan") || (uiActive && (settings.isEnabled(.fans) || activeDetail == "fans")) {
-            let fans = refreshFans()
+            // 性能：面板关闭时只读 RPM（barOnly 跳过 F?Tg / 手动掩码——菜单栏用不到，
+            // Intel 取样显示这两个调用占刷新耗时的约 3/4）
+            let fans = refreshFans(barOnly: !uiActive)
             barFanRPM = fans.first?.rpm
             if uiActive { p.fans = fans }
         } else {
@@ -760,7 +831,15 @@ final class SystemMonitor: ObservableObject {
     // MARK: 温度
 
     private func refreshTemps() -> [SensorReading] {
+        if !smc.opened { smc.ensureOpen() }
         guard smc.opened else { return lastGoodTemps }
+        // 159 个 SMC 温度键逐秒读取代价较高；温度本身变化很慢，2 秒一次足够。
+        // 失败期（lastGoodTemps 为空）不节流，保证首次加载与故障恢复能立即重试。
+        if !lastGoodTemps.isEmpty,
+           Date().timeIntervalSince(lastFullTempScan) < 2 {
+            return lastGoodTemps
+        }
+        lastFullTempScan = Date()
         let found = tempKeys.compactMap { c in
             smc.temperature(c.key).map { SensorReading(key: c.key, label: c.label, value: $0) }
         }
@@ -774,7 +853,11 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: 风扇
 
-    private func refreshFans() -> [FanInfo] {
+    /// - Parameter barOnly: 菜单栏模式（面板关闭）——只读转速，跳过目标转速与手动掩码。
+    ///   写入保护期覆盖仅在面板 UI 可见时有意义，菜单栏模式无需完整状态。
+    private func refreshFans(barOnly: Bool = false) -> [FanInfo] {
+        // 首次启动 SMC 偶发打开失败：立即重试打开，而不是直接放弃（否则风扇卡片永远不出现）
+        if !smc.opened { smc.ensureOpen() }
         guard smc.opened else { return lastGoodFans }
         func readAll() -> [FanInfo] {
             let n = smc.fanCount()
@@ -783,7 +866,9 @@ final class SystemMonitor: ObservableObject {
             for i in 0..<n {
                 // 性能优化：name/min/max 为静态元数据，缓存后每 tick 只读 Ac+Tg 两个键
                 let rpm = smc.fanRPM(i)
-                guard let rpm = rpm, rpm > 0 else { return [] }   // 任一风扇读取失败 → 整体走粘性
+                // 0 RPM 是 Apple Silicon 风扇停转的真实读数，不是读取失败；
+                // 只有 nil（键不存在或读失败）才整体走粘性兜底。
+                guard let rpm = rpm, rpm >= 0, rpm < 20000 else { return [] }
                 let base: (name: String, min: Double, max: Double)
                 if let s = fanStaticCache[i] {
                     base = s
@@ -797,8 +882,8 @@ final class SystemMonitor: ObservableObject {
                 // ⚠️ Apple Silicon 的 flt 读数会有 ±1~2 RPM 抖动（实测 F0Ac=999 / F0Mn=1000），
                 //    不能再用严格 >= min，否则 M 系列风扇永远被判无效而不显示。
                 //    保留 10% 容差：既能容纳抖动，又能挡住过渡期异常值。
-                if base.min > 0 && rpm < base.min * 0.9 { return [] }
-                var tgt = smc.fanTarget(i)
+                if rpm > 0, base.min > 0, rpm < base.min * 0.9 { return [] }
+                var tgt = barOnly ? nil : smc.fanTarget(i)
                 if let t = tgt, t < base.min {
                     // SMC 模式切换瞬间 F?Tg 可能读到 0：低于 min 视为无效，用上次好值兜底
                     tgt = lastGoodFans.first(where: { $0.id == base.name })?.target
@@ -806,14 +891,24 @@ final class SystemMonitor: ObservableObject {
                 // 手动模式判定：M 系列读 F?Md/F?md，Intel 读 FS! 掩码。
                 // 读取失败（nil）时沿用上次值，避免瞬时读失败把手动误显示成自动。
                 let forced: Bool
-                if let m = smc.fanIsManual(i) {
+                if barOnly {
+                    forced = false
+                } else if let m = smc.fanIsManual(i) {
                     forced = m
                 } else {
                     forced = lastGoodFans.first(where: { $0.id == base.name })?.forced ?? false
                 }
+                // 写入保护期：SMC 读回滞后 2~3 秒，用共享草稿钉住手动状态与目标转速，
+                // 避免写入后的过渡帧把徽章 / 大数字 / 滑块闪回自动态（Intel 版同步写入无此问题）。
+                var finalTarget = tgt
+                var finalForced = forced
+                if let guardState = fanWriteGuard(base.name) {
+                    finalForced = guardState.forced
+                    finalTarget = guardState.target
+                }
                 result.append(FanInfo(name: base.name, rpm: rpm, min: base.min, max: base.max,
-                                      target: tgt,
-                                      forced: forced))
+                                      target: finalTarget,
+                                      forced: finalForced))
             }
             return result
         }
@@ -827,7 +922,9 @@ final class SystemMonitor: ObservableObject {
         if result.isEmpty && !lastGoodFans.isEmpty {
             return lastGoodFans
         }
-        if !result.isEmpty { lastGoodFans = result }
+        // barOnly 模式（target/forced 为占位值）不回写粘性缓存，
+        // 避免污染面板重开时的兜底数据
+        if !result.isEmpty && !barOnly { lastGoodFans = result }
         return result
     }
 
@@ -991,6 +1088,11 @@ final class SystemMonitor: ObservableObject {
             guard smc.setFanManual(index, manual: true) else { return false }
             ok = smc.writeFanTarget(index, rpm: rpm)
         }
+        if ok {
+            // 写入成功后 SMC 读回仍滞后，先钉住期望状态；
+            // 紧随的 refresh() 会读到过渡态旧值，由保护期挡在 UI 之外。
+            guardFanWrite(info.name, forced: true, target: rpm, lockDraft: true)
+        }
         refresh()
         return ok
     }
@@ -998,11 +1100,18 @@ final class SystemMonitor: ObservableObject {
     /// 恢复风扇自动模式
     @discardableResult
     func restoreFanAuto(index: Int) -> Bool {
+        guard index >= 0, index < panel.fans.count else { return false }
+        let info = panel.fans[index]
         let ok: Bool
         if helperInstalled {
             ok = Self.runHelper(["auto", "\(index)"]) != nil
         } else {
             ok = smc.setFanManual(index, manual: false)
+        }
+        if ok {
+            // 恢复自动只钉住「自动」徽章（防止过渡帧闪回手动），
+            // 但不锁草稿：syncDraft 须实时跟随实际转速，否则滑块卡住 3.5 秒。
+            guardFanWrite(info.name, forced: false, target: info.rpm, lockDraft: false)
         }
         refresh()
         return ok
@@ -1167,10 +1276,44 @@ final class SystemMonitor: ObservableObject {
             if !charging, est > 0, est.isFinite {
                 minutes = Int(est / 60)
             }
+            // 健康度 / 循环 / 温度 / 容量：AppleSmartBattery 注册表（台式机无此服务）
+            var health: Double? = nil
+            var cycles: Int? = nil
+            var tempC: Double? = nil
+            var maxMah: Int? = nil
+            var designMah: Int? = nil
+            var biter: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"), &biter) == KERN_SUCCESS {
+                defer { IOObjectRelease(biter) }
+                let bent = IOIteratorNext(biter)
+                if bent != 0 {
+                    defer { IOObjectRelease(bent) }
+                    func propI(_ k: String) -> Int? {
+                        guard let cf = IORegistryEntryCreateCFProperty(bent, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
+                        return cf as? Int
+                    }
+                    let rawMax = propI("AppleRawMaxCapacity") ?? propI("MaxCapacity")
+                    let design = propI("DesignCapacity")
+                    if let r = rawMax, let d = design, d > 0 {
+                        maxMah = r
+                        designMah = d
+                        health = Double(r) / Double(d) * 100
+                    }
+                    cycles = propI("CycleCount")
+                    if let t = propI("Temperature"), t > 0 {   // 百分之一摄氏度
+                        tempC = Double(t) / 100.0
+                    }
+                }
+            }
             return BatteryInfo(percent: pct,
                                charging: charging,
                                acPowered: state == "AC Power",
-                               timeToEmptyMinutes: minutes)
+                               timeToEmptyMinutes: minutes,
+                               health: health,
+                               cycles: cycles,
+                               tempC: tempC,
+                               maxMah: maxMah,
+                               designMah: designMah)
         }
         return nil
     }

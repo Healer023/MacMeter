@@ -170,3 +170,35 @@
 "The installed helper only supports Intel Macs. Click above and enter your password once to upgrade — then fan control works on Apple Silicon." = "The installed helper only supports Intel Macs. Click above and enter your password once to upgrade — then fan control works on Apple Silicon.";
 "Write failed" = "Write failed";
 "Purge completed" = "Purge completed";
+
+// v2.2.6 新增（Intel 版 UI 移植）
+"Hot Zones" = "Hot Zones";
+"Current speed" = "Current speed";
+"Manual target" = "Manual target";
+"Apply" = "Apply";
+"Low" = "Low";
+"Medium" = "Medium";
+"High" = "High";
+"GPU usage unavailable" = "GPU usage unavailable";
+"Power Breakdown" = "Power Breakdown";
+"Battery power" = "Battery power";
+"Battery & Power" = "Battery & Power";
+"Max capacity" = "Max capacity";
+"Cycles" = "Cycles";
+"Capacity" = "Capacity";
+"Max capacity comes from macOS reporting; raw capacity may differ. Battery status: normal" = "Max capacity comes from macOS reporting; raw capacity may differ. Battery status: normal";
+"Adapter voltage (rated)" = "Adapter voltage (rated)";
+"Adapter current (rated)" = "Adapter current (rated)";
+"Battery V/I update live — values are tiny on a full battery; adapter V/I are the rated specs" = "Battery V/I update live — values are tiny on a full battery; adapter V/I are the rated specs";
+"Activity Monitor" = "Activity Monitor";
+"Alerts & Launch" = "Alerts & Launch";
+"Open Activity Monitor" = "Open Activity Monitor";
+"Memory Pressure" = "Memory Pressure";
+"Fans parked at zero RPM" = "Fans are parked at 0 RPM — normal on Apple Silicon laptops under light load. They spin up automatically when the Mac gets hot.";
+"Desktop models have no battery voltage/current; system power is reported above." = "Desktop models have no battery voltage/current; system power is reported above.";
+"Install fan helper" = "Install fan helper";
+"Fan speed control needs a helper" = "Fan speed control needs a helper";
+"To use fan speed control correctly, MacMeter needs to install a tiny root helper (macmeter-fanctl). It only talks to the SMC — no network access, no data collection. You will be asked for the administrator password once." = "To use fan speed control correctly, MacMeter needs to install a tiny root helper (macmeter-fanctl). It only talks to the SMC — no network access, no data collection. You will be asked for the administrator password once.";
+"Detecting fans…" = "Detecting fans…";
+"Cannot access SMC — retrying automatically" = "Cannot access SMC — retrying automatically";
+"Cancel" = "Cancel";

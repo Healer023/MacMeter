@@ -98,8 +98,28 @@ final class SMC {
         if IOServiceOpen(service, mach_task_self_, 0, &c) == KERN_SUCCESS {
             connection = c
             opened = true
+            cachedFanCount = nil   // 重连后重新探测风扇数量，避免缓存到失败期的 0
         }
         NSLog("[MacMeter] SMC 重连: \(opened ? "成功" : "失败")")
+    }
+
+    /// 首次打开失败后的自动恢复：App 启动瞬间 IOServiceOpen 偶发失败（系统忙/服务未就绪），
+    /// 旧逻辑里 refreshFans/refreshTemps 见 opened=false 直接返回空数据，永远不会再尝试打开，
+    /// 风扇/温度卡片就永远不出现。此方法在未打开时立即重试（不受 60 秒节流限制），
+    /// 开销为一次 IOServiceGetMatchingService + IOServiceOpen，未打开期间每秒一次可接受。
+    func ensureOpen() {
+        guard !opened else { return }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != 0 else { return }
+        defer { IOObjectRelease(service) }
+        var c: io_connect_t = 0
+        if IOServiceOpen(service, mach_task_self_, 0, &c) == KERN_SUCCESS {
+            connection = c
+            opened = true
+            cachedFanCount = nil
+            keyInfoCache.removeAll()   // 重新缓存键元数据
+            NSLog("[MacMeter] SMC 延迟打开成功")
+        }
     }
 
     // MARK: 底层调用
@@ -296,10 +316,21 @@ final class SMC {
 
     func fanCount() -> Int {
         if let n = cachedFanCount { return n }
-        guard let v = raw("FNum"), v.size > 0 else { return 0 }
-        let n = Int(v.bytes[0])
-        if n > 0 { cachedFanCount = n }
-        return n
+        // 首选 FNum（Intel / 多数 M 系列都有）。
+        if let v = raw("FNum"), v.size > 0 {
+            let n = Int(v.bytes[0])
+            if n > 0 { cachedFanCount = n; return n }
+        }
+        // 兜底：部分 Apple Silicon 机型（如 M1 Pro MacBook Pro）FNum 缺失或返回 0，
+        // 但 F?Ac 实际可读。逐个探测转速键，避免把有风扇的机型误判成无风扇。
+        var detected = 0
+        for i in 0..<8 {
+            guard raw(String(format: "F%dAc", i)) != nil else { break }
+            detected = i + 1
+        }
+        // 探测完成（含"确实没有风扇"）也缓存，避免无风扇机型每秒重复探测 8 个键。
+        if opened { cachedFanCount = detected }
+        return detected
     }
 
     func fan(_ index: Int) -> FanReading? {
@@ -309,7 +340,9 @@ final class SMC {
             return Self.decode(v)
         }
         let p = String(format: "F%d", index)
-        guard let rpm = fanVal(p + "Ac"), rpm > 0, rpm < 20000 else { return nil }
+        // Apple Silicon 笔记本低负载时风扇完全停转，F?Ac 合法读到 0 RPM。
+        // 只有「键读不到」才算失败；0 是真实测量值，不能丢掉，否则风扇卡片整体消失。
+        guard let rpm = fanVal(p + "Ac"), rpm >= 0, rpm < 20000 else { return nil }
         // F0ID 的字节 4 之后是风扇描述名
         var name: String? = nil
         if let idv = raw(p + "ID"), idv.size > 4 {
@@ -317,9 +350,13 @@ final class SMC {
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
             if let s = s, !s.isEmpty { name = s }
         }
+        let lo = fanVal(p + "Mn") ?? 0
+        var hi = fanVal(p + "Mx") ?? 0
+        // 个别 M 系列机型不暴露 F?Mx，给一个合理上限，避免 min=max=0 让滑杆失效。
+        if hi <= lo { hi = lo > 0 ? lo * 4 : 6000 }
         return FanReading(rpm: rpm,
-                          min: fanVal(p + "Mn") ?? 0,
-                          max: fanVal(p + "Mx") ?? 0,
+                          min: lo,
+                          max: hi,
                           name: name ?? String(format: NSLocalizedString("Fan %d", comment: ""), index + 1))
     }
 

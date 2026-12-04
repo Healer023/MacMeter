@@ -103,6 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timer = t
     }
 
+    /// 上次状态栏标题文本：内容不变时跳过重建与重绘（取样显示每秒无条件赋值造成多余开销）
+    private var lastBarTitle: String?
+
     private func updateBarTitle() {
         guard let button = statusItem?.button else { return }
         let items = SettingsStore.shared.barItems
@@ -127,8 +130,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             parts.append(monitor.chip.shortName)
         }
         if parts.isEmpty { parts = ["MacMeter"] }   // 全关时兜底
+        let title = parts.joined(separator: " ")
+        guard title != lastBarTitle else { return } // 数值无变化：不重建不重绘
+        lastBarTitle = title
         button.attributedTitle = NSAttributedString(
-            string: parts.joined(separator: " "),
+            string: title,
             attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
                 .foregroundColor: NSColor.labelColor,

@@ -170,3 +170,35 @@
 "The installed helper only supports Intel Macs. Click above and enter your password once to upgrade — then fan control works on Apple Silicon." = "当前安装的是仅支持 Intel 芯片的旧版辅助工具。点击上方按钮并输入一次管理员密码完成升级，升级后 M 系列芯片即可使用风扇调速。";
 "Write failed" = "写入失败";
 "Purge completed" = "清理完成";
+
+// v2.2.6 新增（Intel 版 UI 移植）
+"Hot Zones" = "热区概览";
+"Current speed" = "当前转速";
+"Manual target" = "手动目标";
+"Apply" = "应用";
+"Low" = "低";
+"Medium" = "中";
+"High" = "高";
+"GPU usage unavailable" = "GPU 占用不可用";
+"Power Breakdown" = "功耗拆分";
+"Battery power" = "电池功耗";
+"Battery & Power" = "电池与供电";
+"Max capacity" = "系统最大容量";
+"Cycles" = "循环";
+"Capacity" = "容量";
+"Max capacity comes from macOS reporting; raw capacity may differ. Battery status: normal" = "最大容量来自 macOS 系统报告；原始容量可能不同。电池状态：正常";
+"Adapter voltage (rated)" = "适配器电压（额定）";
+"Adapter current (rated)" = "适配器电流（额定）";
+"Battery V/I update live — values are tiny on a full battery; adapter V/I are the rated specs" = "电池电压/电流实时刷新——满电插电时数值很小是正常的；适配器电压/电流为额定规格（非实时）";
+"Activity Monitor" = "活动监视器";
+"Alerts & Launch" = "告警与启动";
+"Open Activity Monitor" = "打开活动监视器";
+"Memory Pressure" = "内存压力";
+"Fans parked at zero RPM" = "风扇当前为 0 RPM（停转）——Apple 芯片笔记本低负载时属正常现象，机身升温后会自动启动。";
+"Desktop models have no battery voltage/current; system power is reported above." = "台式机没有电池电压/电流读数，系统功耗见上方。";
+"Install fan helper" = "安装风扇辅助工具";
+"Fan speed control needs a helper" = "需要安装风扇辅助工具";
+"To use fan speed control correctly, MacMeter needs to install a tiny root helper (macmeter-fanctl). It only talks to the SMC — no network access, no data collection. You will be asked for the administrator password once." = "要正确使用风扇调速功能，MacMeter 需要安装一个微型 root 辅助工具（macmeter-fanctl）。它只与 SMC 通信——不联网、不收集任何数据。安装只需输入一次管理员密码，永久生效。";
+"Detecting fans…" = "正在检测风扇…";
+"Cannot access SMC — retrying automatically" = "暂时无法访问 SMC，正在自动重试…";
+"Cancel" = "取消";

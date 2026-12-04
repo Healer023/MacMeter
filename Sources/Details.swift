@@ -90,6 +90,34 @@ func uptimeText() -> String {
     return d > 0 ? String(format: "%d 天 %d 小时", d, h) : String(format: "%d 小时 %d 分", h, Int(t) % 3600 / 60)
 }
 
+struct HotZoneTile: View {
+    let label: String
+    let key: String
+    let value: Double?
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Capsule()
+                .fill(color)
+                .frame(width: 10, height: 34)
+                .opacity(value != nil ? 1 : 0.25)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(Palette.navy.opacity(0.72))
+                Text(value.map { String(format: "%.0f °C", $0) } ?? "—")
+                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(Palette.navy)
+                Text(key).font(.system(size: 9.5)).foregroundColor(Palette.navy.opacity(0.55))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.tileBg))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.line, lineWidth: 1))
+    }
+}
+
 // MARK: - 各模块详情页
 
 extension RootView {
@@ -262,12 +290,12 @@ extension RootView {
                         }
                         .buttonStyle(.plain)
                         .disabled(monitor.purging || monitor.helperInstalling)
-                        // 更新/安装辅助工具（旧版无 purge 子命令时由此更新）
+                        // 安装辅助工具（同一 helper 兼管风扇调速与 purge；点击先弹确认提示）
                         Button(action: {
-                            monitor.autoPurgeAfterInstall = true
-                            monitor.installOrUpdateHelper()
+                            helperInstallPurgeAfter = true
+                            showHelperInstallPrompt = true
                         }) {
-                            Label(monitor.helperInstalled ? L("Update helper") : L("Enable fan control"),
+                            Label(L("Install fan helper"),
                                   systemImage: monitor.helperInstalling ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(monitor.helperInstalled ? Palette.net : .white)
@@ -320,36 +348,27 @@ extension RootView {
         let maxTemp = p.temps.map { $0.value }.max() ?? 0
         let status: (Color, String) = maxTemp < 75 ? (Palette.mem, L("Temperature normal")) :
             maxTemp < 85 ? (Palette.power, L("Slightly high")) : (Palette.tempRed, L("Overheating"))
-        let cpuTemp = p.temps.filter { $0.label == "CPU" || $0.label == "CPU Core" }.map { $0.value }.max()
-        let gpuTemp = p.temps.filter { $0.label == "GPU" }.map { $0.value }.max()
+        let cpuTemp = p.temps.filter { $0.label == "CPU" || $0.label == "CPU Core" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
+        let gpuTemp = p.temps.filter { $0.label == "GPU" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
+        let memTemp = p.temps.filter { $0.label == "Memory" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
+        let batTemp = p.temps.filter { $0.label == "Battery" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
         return VStack(spacing: 10) {
-            ModuleCard(title: DetailPage.temps.title, icon: "thermometer.medium", color: Palette.tempRed) {
+            ModuleCard(title: DetailPage.temps.title, icon: "flame", color: Palette.tempRed) {
                 VStack(alignment: .leading, spacing: 8) {
                     StatusHeadline(color: status.0, text: status.1, sub: String(format: L("%d sensors detected"), p.temps.count))
-                    HStack(spacing: 16) {
-                        if let c = cpuTemp {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(L("Processor")).font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                                Text(String(format: "%.0f°C", c))
-                                    .font(.system(size: 20, weight: .bold, design: .rounded)).monospacedDigit()
-                                    .foregroundColor(tempColor(c))
-                            }
-                        }
-                        if let g = gpuTemp {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(L("GPU")).font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                                Text(String(format: "%.0f°C", g))
-                                    .font(.system(size: 20, weight: .bold, design: .rounded)).monospacedDigit()
-                                    .foregroundColor(tempColor(g))
-                            }
-                        }
-                        Spacer()
-                        Pill(text: status.1, color: status.0)
-                    }
+                }
+            }
+            ModuleCard(title: L("Hot Zones"), icon: "thermometer.medium", color: Palette.tempRed) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    HotZoneTile(label: L("Processor"), key: cpuTemp?.1 ?? "—", value: cpuTemp?.0, color: Palette.tempRed)
+                    HotZoneTile(label: "GPU", key: gpuTemp?.1 ?? "—", value: gpuTemp?.0, color: Palette.purple)
+                    HotZoneTile(label: L("Memory"), key: memTemp?.1 ?? "—", value: memTemp?.0, color: Palette.mem)
+                    HotZoneTile(label: L("Battery"), key: batTemp?.1 ?? "—", value: batTemp?.0, color: Palette.mem)
                 }
             }
             ModuleCard(title: L("All sensors"), icon: "sensor.tag.radiowaves.forward", color: Palette.subGray) {
-                VStack(spacing: 9) {
+                // 159 个传感器用 LazyVStack 按需创建视图，避免每次刷新一次性重建全部行
+                LazyVStack(spacing: 9) {
                     ForEach(p.temps) { s in
                         SensorBarRow(label: s.label, key: s.key, value: s.value)
                     }
@@ -472,90 +491,61 @@ extension RootView {
         }
     }
 
-    // 电源详情（三层功耗：系统总功耗 / 芯片功耗 / 电池电压电流 + 适配器）
+    // 电源详情：功耗拆分瓦片 + 电池与供电（截图 02/06 版式）
     var powerDetail: some View {
         let pw = p.power
         let hasBattery = pw?.hasBattery == true || p.battery != nil
-        let sysW = pw?.smcSystemWatts ?? pw?.systemWatts
         return VStack(spacing: 10) {
-            // 电池状态卡（无电池设备自动隐藏）
-            if hasBattery {
-                ModuleCard(title: DetailPage.power.title, icon: "bolt", color: Palette.power) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        StatusHeadline(color: (p.battery?.charging ?? false) ? Palette.mem : Palette.power,
-                                       text: (p.battery?.charging ?? false) ? L("Charging") : (p.battery?.acPowered ?? false) ? L("AC Power") : L("On battery"),
-                                       sub: p.battery.map { L("Battery") + " · \($0.percent)%" } ?? L("No battery"))
-                        HStack(spacing: 14) {
-                            GaugeRing(progress: batteryProgress, color: Palette.power, icon: "bolt", size: 62)
-                            StatColumn(label: L("Battery"), value: batteryText)
-                            if let m = p.battery?.timeToEmptyMinutes, !(p.battery?.charging ?? false) {
-                                StatColumn(label: L("Remaining"), value: String(format: "%dh %02dm", m / 60, m % 60))
-                            }
-                            Spacer()
+            // 功耗拆分瓦片
+            ModuleCard(title: L("Power Breakdown"), icon: "bolt.fill", color: Palette.power) {
+                // 无数据（nil）的瓦片直接不显示，避免一排 "—"
+                let tiles: [(Color, String, Double?)] = [
+                    (Palette.cpu, L("Chip Power"), pw?.chipWatts),
+                    (Palette.power, L("System Power"), pw?.smcSystemWatts ?? pw?.systemWatts),
+                    (Palette.net, L("Adapter power"), (pw?.adapterWatts != nil && pw?.onAC == true) ? pw?.adapterWatts : nil),
+                ]
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(tiles, id: \.1) { t in
+                        if t.2 != nil {
+                            powerTile(color: t.0, label: t.1, value: t.2)
                         }
                     }
                 }
             }
-            // 系统总功耗（SMC PSTR 或 电池口径）
-            ModuleCard(title: L("System Power"), icon: "bolt.fill", color: Palette.power) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(sysW.map { String(format: "%.1f", $0) } ?? "—")
-                            .font(.system(size: 24, weight: .bold, design: .rounded)).monospacedDigit()
-                            .foregroundColor(Palette.navy)
-                        Text("W").font(.system(size: 12, weight: .semibold)).foregroundColor(Palette.subGray)
-                        Spacer()
-                        Pill(text: pw?.onAC == true ? L("AC Power") : L("On battery"), color: pw?.onAC == true ? Palette.mem : Palette.power)
-                    }
-                    Sparkline(values: p.powerHistory, color: Palette.power).frame(height: 40)
-                }
-            }
-            // 芯片功耗（SMC PCPC，实时封装功耗）
-            if let chip = pw?.chipWatts {
-                ModuleCard(title: L("Chip Power"), icon: "cpu", color: Palette.cpu) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(String(format: "%.1f", chip))
-                            .font(.system(size: 24, weight: .bold, design: .rounded)).monospacedDigit()
-                            .foregroundColor(Palette.navy)
-                        Text("W").font(.system(size: 12, weight: .semibold)).foregroundColor(Palette.subGray)
-                        Spacer()
-                        Text(L("CPU package power")).font(.system(size: 10)).foregroundColor(Palette.faintGray)
-                    }
-                }
-            }
-            // 实时电压电流（毫安级精度 + 电流实时曲线，微小的波动也可见）
+            // 实时电压电流
             if pw != nil {
                 ModuleCard(title: L("Live Voltage & Current"), icon: "waveform.path.ecg", color: Palette.net) {
                     VStack(spacing: 8) {
-                        if let bv = pw?.batteryVolts, hasBattery {
+                        if let bv = pw?.batteryVolts, pw?.hasBattery == true {
                             kvRow(label: L("Battery voltage"), value: String(format: "%.3f V", bv))
                         }
-                        if let ba = pw?.batteryAmps, hasBattery {
+                        if let ba = pw?.batteryAmps, pw?.hasBattery == true {
                             kvRow(label: L("Battery current"),
                                   value: abs(ba) < 0.1
                                     ? String(format: "%.0f mA (%@)", abs(ba) * 1000, ba >= 0 ? L("charging") : L("discharging"))
                                     : String(format: "%.2f A (%@)", abs(ba), ba >= 0 ? L("charging") : L("discharging")))
                         }
                         if let av = pw?.adapterVolts, pw?.onAC == true {
-                            kvRow(label: L("Adapter voltage"), value: String(format: "%.2f V", av))
+                            kvRow(label: L("Adapter voltage (rated)"), value: String(format: "%.2f V", av))
                         }
                         if let aa = pw?.adapterAmps, pw?.onAC == true {
-                            kvRow(label: L("Adapter current"), value: String(format: "%.2f A", aa))
+                            kvRow(label: L("Adapter current (rated)"), value: String(format: "%.2f A", aa))
                         }
-                        if let aw = pw?.adapterWatts, pw?.onAC == true {
-                            kvRow(label: L("Adapter power"), value: Fmt.watts(aw))
-                        }
-                        if p.batteryAmpsHistory.count > 2 {
-                            Sparkline(values: p.batteryAmpsHistory, color: Palette.net).frame(height: 36)
-                            HStack(spacing: 6) {
-                                Pill(text: L("Live"), color: Palette.net)
-                                Spacer()
-                                Text(L("Current updates every refresh — small values are normal on a full battery"))
-                                    .font(.system(size: 9)).foregroundColor(Palette.faintGray)
-                            }
+                        if hasBattery || pw?.onAC == true {
+                            Text(L("Battery V/I update live — values are tiny on a full battery; adapter V/I are the rated specs"))
+                                .font(.system(size: 10)).foregroundColor(Palette.subGray)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(L("Desktop models have no battery voltage/current; system power is reported above."))
+                                .font(.system(size: 10.5)).foregroundColor(Palette.subGray)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
+            }
+            // 电池与供电（有电池的机型）
+            if hasBattery {
+                batterySupplyCard
             }
         }
     }
@@ -566,6 +556,97 @@ extension RootView {
             Spacer()
             Text(value).font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundColor(Palette.navy)
         }
+    }
+
+    private func powerTile(color: Color, label: String, value: Double?) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(Palette.navy.opacity(0.72))
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.tileBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.line, lineWidth: 1))
+        .overlay(alignment: .trailing) {
+            Text(value.map { String(format: "%.1f W", $0) } ?? "—")
+                .font(.system(size: 14, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(Palette.navy)
+                .padding(.trailing, 10)
+        }
+        .frame(height: 52)
+    }
+
+    // 电池与供电：AC → System → 电池 流向 + 健康圆环 + 容量条
+    private var batterySupplyCard: some View {
+        let b = p.battery
+        let pw = p.power
+        let flowIn = pw?.adapterWatts ?? pw?.systemWatts
+        let flowBattery = pw?.systemWatts ?? 0
+        return ModuleCard(title: L("Battery & Power"), icon: "battery.100", color: Palette.mem) {
+            VStack(alignment: .leading, spacing: 10) {
+                // 功率流向：AC → System → 电池
+                HStack(spacing: 8) {
+                    flowChip(label: "AC", watts: pw?.onAC == true ? (flowIn ?? 0) : 0, color: Palette.mem)
+                    Image(systemName: "arrow.right").font(.system(size: 11, weight: .bold)).foregroundColor(Palette.mem)
+                    flowChip(label: "System", watts: flowIn ?? 0, color: Palette.cpu)
+                    Image(systemName: "arrow.right").font(.system(size: 11, weight: .bold)).foregroundColor(Palette.cpu)
+                    flowChip(label: L("Battery"), watts: flowBattery, color: Palette.power)
+                }
+                // 健康四联圆环
+                HStack(spacing: 10) {
+                    miniRing(progress: Double(b?.percent ?? 0) / 100, icon: "battery.100", color: Palette.mem, label: L("Battery"), value: "\(b?.percent ?? 0)%")
+                    miniRing(progress: (b?.health ?? 0) / 100, icon: "heart.fill", color: Palette.mem, label: L("Max capacity"), value: (b?.health ?? 0).map { String(format: "%.0f%%", $0) } ?? "—")
+                    miniRing(progress: min((b?.tempC ?? 0) / 60, 1), icon: "thermometer.medium", color: Palette.power, label: L("Temp"), value: (b?.tempC ?? 0).map { String(format: "%.0f °C", $0) } ?? "—")
+                    miniRing(progress: min(Double(b?.cycles ?? 0) / 1000, 1), icon: "arrow.triangle.2.circlepath", color: Palette.net, label: L("Cycles"), value: b?.cycles.map { "\($0)" } ?? "—")
+                }
+                // 容量条
+                if let mx = b?.maxMah, let d = b?.designMah, d > 0 {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(L("Capacity")).font(.system(size: 10.5)).foregroundColor(Palette.subGray)
+                            Spacer()
+                            Text(String(format: "%d%%", Int(Double(mx) / Double(d) * 100)))
+                                .font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(Palette.navy)
+                        }
+                        MeterBar(fraction: Double(mx) / Double(d), color: Palette.mem)
+                        HStack {
+                            Text("max \(mx) mAh").font(.system(size: 9)).foregroundColor(Palette.faintGray)
+                            Spacer()
+                            Text("design \(d) mAh").font(.system(size: 9)).foregroundColor(Palette.faintGray)
+                        }
+                    }
+                }
+                Text(L("Max capacity comes from macOS reporting; raw capacity may differ. Battery status: normal"))
+                    .font(.system(size: 9)).foregroundColor(Palette.faintGray)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func flowChip(label: String, watts: Double, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.system(size: 10)).foregroundColor(Palette.subGray)
+            Text(String(format: "%.2f W", watts))
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(Palette.navy)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(color.opacity(0.12)))
+    }
+
+    private func miniRing(progress: Double, icon: String, color: Color, label: String, value: String) -> some View {
+        VStack(spacing: 4) {
+            GaugeRing(progress: min(max(progress, 0), 1), color: color, icon: icon, size: 38)
+            VStack(spacing: 0) {
+                Text(label).font(.system(size: 9.5)).foregroundColor(Palette.subGray)
+                Text(value).font(.system(size: 12, weight: .bold, design: .rounded)).monospacedDigit().foregroundColor(Palette.navy)
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
 }
